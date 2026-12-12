@@ -1,0 +1,74 @@
+#### GPU, headless demo image for SoftSlidingGym (IROS 2022, "Visual-Tactile Multimodality for
+#### Following Deformable Linear Objects Using Reinforcement Learning").
+####
+#### The upstream docker/Dockerfile is kept untouched; it is broken today because its base image
+#### nvidia/cuda:9.2-devel-ubuntu18.04 was removed from Docker Hub (and it only provides a toolchain,
+#### PyFleX was compiled by hand against a mounted conda env). This image uses the still-published
+#### nvidia/cudagl:9.2-devel-ubuntu18.04 (same CUDA/Ubuntu as upstream, plus GL/EGL). The prebuilt
+#### FleX 1.2 static libs need exactly the CUDA 9.x runtime: >= 10.1 lacks cudaSetupArgument, 10.0
+#### has a larger cudaDeviceProp (stack smashing in NvFlexInit), and glibc must be < 2.31
+#### (__powf_finite). On the RTX 3090 (sm_86) the FleX kernels run via driver PTX JIT, Ubuntu 18.04 system Python 3.6, pip pybind11 2.4.3 (as environment.yml),
+#### compiles PyFleX (NVIDIA FleX 1.2 + EGL headless renderer)
+#### and adds a scripted / random-policy rollout demo of the RopeFollow environment.
+#### No RL training is performed (the SAC agent lives in a separate repository).
+####
+#### Build (from the repository root):
+####   docker build --progress=plain -f docker/Dockerfile.demo -t osrr/lpecyna__softslidinggym:demo .
+####
+#### Run the headless demo (needs an NVIDIA GPU: FleX simulates on CUDA, renders via EGL):
+####   docker run --rm --name osrr_softsliding --gpus all -e NVIDIA_DRIVER_CAPABILITIES=all \
+####     -v /tmp/ssg_out:/out osrr/lpecyna__softslidinggym:demo
+####   -> prints per-episode results and "[demo] RESULT: PASS|FAIL"; GIFs/PNG/JSON written to /out.
+#### Options (env vars): DEMO_EPISODES (default 4 per policy), DEMO_SEED (0), DEMO_IMG (256).
+####
+#### Upstream example (random actions, writes /out/RopeFollow.gif):
+####   docker run --rm --gpus all -e NVIDIA_DRIVER_CAPABILITIES=all -v /tmp/ssg_out:/out \
+####     osrr/lpecyna__softslidinggym:demo python examples/random_env.py --env_name RopeFollow \
+####     --headless 1 --save_video_dir /out
+FROM nvidia/cudagl:9.2-devel-ubuntu18.04
+
+ENV DEBIAN_FRONTEND=noninteractive
+# The NVIDIA apt repos baked into this old image have rotated signing keys: drop them (not needed).
+RUN rm -f /etc/apt/sources.list.d/cuda*.list /etc/apt/sources.list.d/nvidia-ml*.list && \
+    apt-get update && apt-get install -y --no-install-recommends \
+      build-essential cmake git \
+      libglvnd0 libgl1 libglx0 libegl1 libgles2 libxext6 libx11-6 \
+      libgl1-mesa-dev libegl1-mesa-dev freeglut3-dev libglfw3-dev libgles2-mesa-dev \
+      python3 python3-dev python3-pip ffmpeg \
+  && rm -rf /var/lib/apt/lists/*
+
+# glvnd vendor file so libEGL dispatches to the NVIDIA driver injected by nvidia-container-toolkit
+RUN mkdir -p /usr/share/glvnd/egl_vendor.d && \
+    printf '{\n  "file_format_version" : "1.0.0",\n  "ICD" : { "library_path" : "libEGL_nvidia.so.0" }\n}\n' \
+      > /usr/share/glvnd/egl_vendor.d/10_nvidia.json
+
+ENV NVIDIA_VISIBLE_DEVICES=all \
+    NVIDIA_DRIVER_CAPABILITIES=all \
+    LANG=C.UTF-8 LC_ALL=C.UTF-8
+
+# Python 3.6 deps (era pins: numpy<1.24 because the code uses np.float; gym 0.14 and
+# pybind11 2.4.3 as in environment.yml)
+RUN python3 -m pip install --no-cache-dir "pip==21.3.1" "setuptools<60" wheel && \
+    python3 -m pip install --no-cache-dir \
+      pybind11==2.4.3 numpy==1.19.5 scipy==1.5.4 "cloudpickle~=1.2.0" "pyglet<=1.3.2" gym==0.14.0 \
+      opencv-python-headless==4.5.5.64 Pillow==8.4.0 imageio==2.9.0 matplotlib==3.3.4 \
+      joblib click glob2 pyquaternion==0.9.5 Shapely==1.7.1 moviepy==1.0.3 imageio-ffmpeg==0.4.5 decorator==4.4.2
+# The pybind11 2.4.3 wheel has no CMake config: install the CMake package from the v2.4.3 tag
+RUN git clone --depth 1 -b v2.4.3 https://github.com/pybind/pybind11.git /tmp/pybind11 && \
+    mkdir /tmp/pybind11/build && cd /tmp/pybind11/build && \
+    cmake -DPYBIND11_TEST=OFF -DPYTHON_EXECUTABLE=/usr/bin/python3 .. && make install && rm -rf /tmp/pybind11
+
+WORKDIR /workspace/softslidinggym
+COPY . /workspace/softslidinggym
+
+# Same as prepare_1.0.sh / compile_1.0.sh, minus conda and with the system Python version
+ENV PYFLEXROOT=/workspace/softslidinggym/PyFlex
+ENV PYTHONPATH=/workspace/softslidinggym/PyFlex/bindings/build:/workspace/softslidinggym
+ENV LD_LIBRARY_PATH=/workspace/softslidinggym/PyFlex/external/SDL2-2.0.4/lib/x64:${LD_LIBRARY_PATH}
+RUN cd PyFlex/bindings && rm -rf build && mkdir build && cd build && \
+    cmake -DPYBIND11_PYTHON_VERSION=3.6 .. && \
+    make -j"$(nproc)" && ls -la pyflex*.so && \
+    cd /workspace/softslidinggym && python3 -c "import pyflex; print('pyflex import OK')"
+
+RUN chmod +x docker/demo/run_demo.sh && mkdir -p /out
+CMD ["/workspace/softslidinggym/docker/demo/run_demo.sh"]
